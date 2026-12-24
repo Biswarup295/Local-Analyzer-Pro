@@ -66,7 +66,7 @@ Local-Analyzer-Pro-/
 
 1. Clone this repository:
    ```bash
-   git clone https://github.com/Biswarup295/Local-Analyzer-Pro-.git
+   git clone https://github.com/Biswarup295/Local-Analyzer-Pro.git
    ```
 2. Open Chrome (or another Chromium-based browser, version `109+`) and navigate to `chrome://extensions/`.
 3. Enable **Developer mode** (top-right corner).
