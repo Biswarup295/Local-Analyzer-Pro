@@ -1,0 +1,172 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Local Chess Analyzer</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <div class="popup-container" id="popup-container">
+    <header class="popup-header">
+      <div class="popup-brand">
+        <span style="font-size: 20px; line-height: 1; color: #22c55e;">♞</span>
+        <h1 class="popup-title">Chess Analyzer</h1>
+        <span class="badge">Local WASM</span>
+      </div>
+      <label class="toggle-switch">
+        <input type="checkbox" id="enabled-toggle" checked />
+        <span class="toggle-slider"></span>
+      </label>
+    </header>
+
+    <main class="popup-content">
+      <!-- Overlay Toggle -->
+      <section class="settings-section">
+        <div class="setting-row">
+          <div class="setting-label">
+            <label for="analysis-toggle">Board Overlay</label>
+            <span class="setting-description">Show arrows and evaluation on board</span>
+          </div>
+          <label class="toggle-switch">
+            <input type="checkbox" id="analysis-toggle" checked />
+            <span class="toggle-slider"></span>
+          </label>
+        </div>
+      </section>
+
+      <!-- Side Selection: White / Black / Auto -->
+      <section class="settings-section">
+        <div class="setting-row setting-row-vertical">
+          <div class="setting-label">
+            <label>Display Overlay For Side</label>
+            <span class="setting-description">Lock overlay to White, Black, or board orientation</span>
+          </div>
+          <div class="segmented-control" id="side-selector">
+            <button type="button" class="seg-btn active" data-side="white">♔ White</button>
+            <button type="button" class="seg-btn" data-side="black">♚ Black</button>
+            <button type="button" class="seg-btn" data-side="auto">Auto</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Openings & Gambits Repertoire -->
+      <section class="settings-section">
+        <div class="setting-row">
+          <div class="setting-label">
+            <label for="openings-toggle">Openings &amp; Gambits</label>
+            <span class="setting-description">Show multi-arrow repertoire &amp; gambit traps</span>
+          </div>
+          <label class="toggle-switch">
+            <input type="checkbox" id="openings-toggle" checked />
+            <span class="toggle-slider"></span>
+          </label>
+        </div>
+
+        <div id="openings-controls" class="openings-controls">
+          <div class="segmented-control style-control" id="opening-style-selector">
+            <button type="button" class="seg-btn active" data-style="all">All Lines</button>
+            <button type="button" class="seg-btn" data-style="solid">Solid</button>
+            <button type="button" class="seg-btn" data-style="gambit">⚡ Gambits</button>
+          </div>
+
+          <div class="arrow-legend">
+            <span><i class="dot cyan"></i>Engine</span>
+            <span><i class="dot amber"></i>Human</span>
+            <span><i class="dot green"></i>Book</span>
+            <span><i class="dot purple"></i>Gambit</span>
+          </div>
+
+          <div id="book-moves-card" class="book-card" style="display: none;"></div>
+        </div>
+      </section>
+
+      <!-- Engine Strength -->
+      <section class="settings-section">
+        <div class="setting-row setting-row-vertical">
+          <div class="setting-label">
+            <label for="depth-input">Stockfish Depth (<span id="depth-num">15</span>)</label>
+            <span class="setting-description">Search depth for optimal baseline</span>
+          </div>
+          <div class="input-with-value">
+            <input type="range" id="depth-input" min="1" max="20" value="15" class="range-input" />
+            <span id="depth-value" class="input-value">~2600</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- Human Mode Section -->
+      <section class="settings-section human-section">
+        <div class="setting-row">
+          <div class="setting-label">
+            <label for="human-mode-toggle">Human Mode</label>
+            <span class="setting-description">Simulate &amp; explain moves at your rating</span>
+          </div>
+          <label class="toggle-switch">
+            <input type="checkbox" id="human-mode-toggle" />
+            <span class="toggle-slider"></span>
+          </label>
+        </div>
+
+        <div id="human-controls" class="human-controls" style="display: none;">
+          <div class="setting-row setting-row-vertical" style="margin-top: 10px;">
+            <div class="setting-label">
+              <label for="human-rating-input">Target Human Rating</label>
+              <span class="setting-description" id="human-rating-tier">Intermediate Club Player</span>
+            </div>
+            <div class="input-with-value">
+              <input
+                type="range"
+                id="human-rating-input"
+                min="600"
+                max="2800"
+                step="100"
+                value="1200"
+                class="range-input range-amber"
+              />
+              <span id="human-rating-value" class="input-value amber">1200</span>
+            </div>
+          </div>
+
+          <div class="human-insight-box" id="live-human-insight">
+            Turn on Human Mode on a live or reviewed board to see rating-calibrated move insights.
+          </div>
+
+          <button type="button" id="analyze-game-btn" class="btn-human">
+            Analyze Whole Game (Human Mode)
+          </button>
+
+          <div id="whole-game-progress" class="progress-wrap" style="display: none;">
+            <div class="progress-bar-bg">
+              <div id="whole-game-bar" class="progress-bar-fill" style="width: 0%;"></div>
+            </div>
+            <span id="whole-game-status" class="progress-text">Analyzing game…</span>
+          </div>
+
+          <div id="whole-game-report" class="game-report" style="display: none;"></div>
+        </div>
+      </section>
+
+      <!-- Last Evaluation Card -->
+      <section class="settings-section">
+        <div class="eval-card">
+          <div class="eval-header">
+            <span class="eval-label">Engine Evaluation</span>
+            <span id="eval-score" class="eval-score">0.0</span>
+          </div>
+          <div id="eval-pv" class="eval-pv">Waiting for board position…</div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="popup-footer">
+      <div id="status" class="status-indicator">
+        <span id="status-dot" class="status-dot"></span>
+        <span id="status-text" class="status-text">Ready</span>
+      </div>
+    </footer>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>
