@@ -103,4 +103,4 @@ This tool is intended for **post-game analysis, study, and educational use**. Do
 
 ## License
 
-Add your preferred license here (e.g., MIT).
+This project is licensed under the GNU General Public License v3.0 (GPL-3.0) — see the LICENSE file for details.
