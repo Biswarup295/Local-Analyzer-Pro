@@ -1,0 +1,8 @@
+# Local Maia-3 ONNX weights & ONNX Runtime Web WASM (downloaded via setup-maia.ps1)
+models/
+engine/ort*
+
+# OS / Editor files
+.DS_Store
+Thumbs.db
+*.log

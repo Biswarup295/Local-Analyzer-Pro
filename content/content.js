@@ -1,4 +1,4 @@
-﻿(function () {
+(function () {
   "use strict";
 
   const platform = window.location.hostname.includes("lichess.org") ? "lichess" : "chess.com";
@@ -14,15 +14,35 @@
     selectedSide: "white",
     humanModeEnabled: false,
     humanRating: 1200,
+    maiaEnabled: true,
+    showEngineInHumanMode: false,
+    blunderGuardEnabled: true,
+    humanPacingEnabled: true,
     openingsEnabled: true,
-    openingStyle: "all"
+    openingStyle: "all",
+    maxArrows: 3,
+    myOpenings: [],
+    evalBarEnabled: true
   };
 
   let cachedBoard = null;
-  let lastFullFen = null;
+  let lastFullCacheKey = null;
+  let lastObservedBoardSig = null;
   let requestCounter = 0;
   let debounceTimer = null;
+  let pacingTimer = null;
   let isWholeGameRunning = false;
+
+  // For zero-cost live move-quality feedback after the player moves
+  let lastTurnSnapshot = null;
+
+  // Streaming port to service worker
+  let streamPort = null;
+  let activeStreamCtx = null;
+
+  // Scoped MutationObserver references
+  let domObserver = null;
+  let observedTargets = new Set();
 
   const CHESSCOM_PIECES = {
     wp: "P", wn: "N", wb: "B", wr: "R", wq: "Q", wk: "K",
@@ -54,6 +74,24 @@
     return null;
   }
 
+  function findMoveListContainer() {
+    const selectors =
+      platform === "lichess"
+        ? ["rm6", "l4x", ".tview2", ".moves", ".analyse__moves", ".round__app"]
+        : [
+            "wc-simple-move-list",
+            "wc-move-list",
+            ".move-list",
+            "vertical-move-list",
+            '[class*="move-list"]'
+          ];
+    for (const sel of selectors) {
+      const el = document.querySelector(sel);
+      if (el) return el;
+    }
+    return null;
+  }
+
   function isBoardFlipped(boardEl) {
     if (platform === "lichess") {
       const wrap = boardEl.closest(".cg-wrap");
@@ -74,22 +112,7 @@
   }
 
   function extractMoveList() {
-    const containerSelectors =
-      platform === "lichess"
-        ? ["rm6", "l4x", ".tview2", ".moves", ".analyse__moves", ".round__app"]
-        : [
-            "wc-simple-move-list",
-            "wc-move-list",
-            ".move-list",
-            "vertical-move-list",
-            '[class*="move-list"]'
-          ];
-
-    let container = null;
-    for (const sel of containerSelectors) {
-      container = document.querySelector(sel);
-      if (container) break;
-    }
+    const container = findMoveListContainer();
     if (!container) return [];
 
     const nodeSelectors =
@@ -157,16 +180,17 @@
     return squares;
   }
 
+  function placementToGrid(placement) {
+    return placement.split("/").map(expandFenRank);
+  }
+
   function detectCastlingRights(placement, moves) {
     let wK = true, wQ = true, bK = true, bQ = true;
 
     for (let i = 0; i < moves.length; i++) {
       const san = moves[i];
       const whiteMove = i % 2 === 0;
-      if (san.startsWith("O-O")) {
-        if (whiteMove) { wK = false; wQ = false; }
-        else { bK = false; bQ = false; }
-      } else if (san.startsWith("K")) {
+      if (san.startsWith("O-O") || san.startsWith("K")) {
         if (whiteMove) { wK = false; wQ = false; }
         else { bK = false; bQ = false; }
       } else if (san.startsWith("R")) {
@@ -192,15 +216,60 @@
     return `${wK ? "K" : ""}${wQ ? "Q" : ""}${bK ? "k" : ""}${bQ ? "q" : ""}` || "-";
   }
 
-  function detectEnPassant(turn, moves) {
-    if (moves.length === 0) return "-";
-    const lastMove = moves[moves.length - 1];
-    const match = lastMove.match(/^([a-h])([45])$/);
-    if (!match) return "-";
-    const file = match[1];
-    const rank = parseInt(match[2], 10);
-    if (turn === "w" && rank === 5) return `${file}6`;
-    if (turn === "b" && rank === 4) return `${file}3`;
+  // Strictly verified en-passant detection: prevents phantom diagonal pawn captures
+  // when a non-pawn occupies the square or when the pawn pushed only 1 rank.
+  function detectEnPassant(placement, turn, moves) {
+    if (!Array.isArray(moves) || moves.length === 0) return "-";
+
+    let candidateEp = "-";
+
+    // 1. Replay move list with chess.js to confirm the last move was truly a 2-square pawn push
+    if (typeof Chess !== "undefined") {
+      try {
+        const replay = new Chess();
+        let lastMoveObj = null;
+        let synced = true;
+        for (const san of moves) {
+          const m = replay.move(san, { sloppy: true });
+          if (!m) {
+            synced = false;
+            break;
+          }
+          lastMoveObj = m;
+        }
+        if (synced && lastMoveObj) {
+          const replayPlacement = replay.fen().split(/\s+/)[0];
+          if (replayPlacement === placement && replay.turn() === turn) {
+            // Exact match with live board — trust chess.js's own en-passant square!
+            return replay.fen().split(/\s+/)[3] || "-";
+          }
+          if (lastMoveObj.flags.includes("b")) {
+            const file = lastMoveObj.to[0];
+            const rank = parseInt(lastMoveObj.to[1], 10);
+            if (turn === "w" && rank === 5) candidateEp = `${file}6`;
+            else if (turn === "b" && rank === 4) candidateEp = `${file}3`;
+          }
+        }
+      } catch {}
+    }
+
+    if (candidateEp === "-") return "-";
+
+    // 2. Verify physical piece placement on the live board before accepting candidateEp
+    const grid = placementToGrid(placement);
+    const f = candidateEp.charCodeAt(0) - 97;
+    if (turn === "w" && candidateEp[1] === "6") {
+      // Must have Black pawn 'p' on rank 5 (row 3), empty rank 6 (row 2), empty rank 7 (row 1)
+      if (grid[3]?.[f] === "p" && grid[2]?.[f] === null && grid[1]?.[f] === null) {
+        return candidateEp;
+      }
+    } else if (turn === "b" && candidateEp[1] === "3") {
+      // Must have White pawn 'P' on rank 4 (row 4), empty rank 3 (row 5), empty rank 2 (row 6)
+      if (grid[4]?.[f] === "P" && grid[5]?.[f] === null && grid[6]?.[f] === null) {
+        return candidateEp;
+      }
+    }
+
     return "-";
   }
 
@@ -287,7 +356,7 @@
     const moves = extractMoveList();
     const turn = detectTurn(boardEl, moves);
     const castling = detectCastlingRights(placement, moves);
-    const ep = detectEnPassant(turn, moves);
+    const ep = detectEnPassant(placement, turn, moves);
     const fullmove = Math.max(1, Math.floor(moves.length / 2) + 1);
 
     const fen = `${placement} ${turn} ${castling} ${ep} 0 ${fullmove}`;
@@ -306,6 +375,39 @@
     return true;
   }
 
+  function getLegalMoveSet(fen) {
+    const set = new Set();
+    if (typeof Chess === "undefined") return set;
+    try {
+      const g = new Chess(fen);
+      for (const m of g.moves({ verbose: true })) {
+        set.add(`${m.from}${m.to}${m.promotion || ""}`);
+      }
+    } catch {}
+    return set;
+  }
+
+  function isLegalReply(fen, firstUci, replyUci) {
+    if (!firstUci || !replyUci || typeof Chess === "undefined") return false;
+    try {
+      const g = new Chess(fen);
+      const m1 = g.move({
+        from: firstUci.slice(0, 2),
+        to: firstUci.slice(2, 4),
+        promotion: firstUci[4] ? firstUci[4].toLowerCase() : undefined
+      });
+      if (!m1) return false;
+      const m2 = g.move({
+        from: replyUci.slice(0, 2),
+        to: replyUci.slice(2, 4),
+        promotion: replyUci[4] ? replyUci[4].toLowerCase() : undefined
+      });
+      return Boolean(m2);
+    } catch {
+      return false;
+    }
+  }
+
   function uciToSan(fen, uciMove) {
     if (typeof Chess === "undefined" || !uciMove || uciMove.length < 4) return uciMove;
     try {
@@ -321,15 +423,296 @@
     }
   }
 
+  // Detect what move the player just played by matching previous FEN to current placement
+  function detectPlayedMoveQuality(currState) {
+    if (!lastTurnSnapshot || !humanAnalyzer || typeof Chess === "undefined") return;
+    if (lastTurnSnapshot.placement === currState.placement) return;
+    if (lastTurnSnapshot.turn === currState.turn) return;
+
+    try {
+      const g = new Chess(lastTurnSnapshot.fen);
+      const legal = g.moves({ verbose: true });
+      let played = null;
+
+      for (const m of legal) {
+        g.move(m);
+        const afterPlacement = g.fen().split(/\s+/)[0];
+        g.undo();
+        if (afterPlacement === currState.placement) {
+          played = {
+            uci: `${m.from}${m.to}${m.promotion || ""}`,
+            san: m.san
+          };
+          break;
+        }
+      }
+
+      if (played) {
+        const quality = humanAnalyzer.classifyPlayedMove(
+          played.uci,
+          lastTurnSnapshot.analysis,
+          lastTurnSnapshot.bookData
+        );
+        if (quality) {
+          overlay.renderMoveQuality({ ...quality, san: played.san });
+        }
+      }
+    } catch {}
+
+    lastTurnSnapshot = null;
+  }
+
+  function cancelPacingTimer() {
+    if (pacingTimer) {
+      clearTimeout(pacingTimer);
+      pacingTimer = null;
+    }
+  }
+
+  function ensureStreamPort() {
+    if (streamPort) return streamPort;
+    try {
+      streamPort = chrome.runtime.connect({ name: "analysis-stream" });
+      streamPort.onDisconnect.addListener(() => {
+        streamPort = null;
+      });
+      streamPort.onMessage.addListener((msg) => {
+        if (!activeStreamCtx || msg.requestId !== activeStreamCtx.reqId) return;
+        if (msg.type === "STREAM_PROGRESS" || msg.type === "STREAM_FINAL") {
+          handleAnalysisUpdate(activeStreamCtx, msg.analysis, msg.type === "STREAM_FINAL");
+        }
+      });
+      return streamPort;
+    } catch {
+      streamPort = null;
+      return null;
+    }
+  }
+
+  // Strictly sanitize every arrow candidate against chess.js legal moves before rendering
+  function sanitizeForOverlay(fen, analysis, bookData, humanInsight) {
+    const legalSet = getLegalMoveSet(fen);
+    if (legalSet.size === 0) return { analysis, bookData, humanInsight };
+
+    const safeCandidates = (analysis?.candidates || [])
+      .filter((c) => legalSet.has(c.move))
+      .map((c) => ({
+        ...c,
+        ponder: c.ponder && isLegalReply(fen, c.move, c.ponder) ? c.ponder : null
+      }));
+
+    const safeBestMove =
+      analysis?.bestMove && legalSet.has(analysis.bestMove)
+        ? analysis.bestMove
+        : safeCandidates[0]?.move || null;
+
+    const safePonder =
+      safeBestMove && analysis?.ponder && isLegalReply(fen, safeBestMove, analysis.ponder)
+        ? analysis.ponder
+        : safeCandidates[0]?.ponder || null;
+
+    const safeAnalysis = analysis
+      ? {
+          ...analysis,
+          bestMove: safeBestMove,
+          ponder: safePonder,
+          candidates: safeCandidates
+        }
+      : null;
+
+    const safeBook = bookData
+      ? {
+          ...bookData,
+          moves: (bookData.moves || []).filter((m) => legalSet.has(m.uci))
+        }
+      : null;
+
+    const safeHuman = humanInsight
+      ? {
+          ...humanInsight,
+          options: (humanInsight.options || [])
+            .filter((o) => legalSet.has(o.uci))
+            .map((o) => ({
+              ...o,
+              ponder: o.ponder && isLegalReply(fen, o.uci, o.ponder) ? o.ponder : null
+            }))
+        }
+      : null;
+
+    return { analysis: safeAnalysis, bookData: safeBook, humanInsight: safeHuman };
+  }
+
+  function handleAnalysisUpdate(ctx, rawAnalysis, isFinal) {
+    if (ctx.reqId !== requestCounter || !rawAnalysis) return;
+    ctx.latestAnalysis = rawAnalysis;
+
+    let bookData = ctx.baseBookData;
+
+    // Case A: Opponent ACCEPTED our gambit, stepped out of static book -> continue attacking
+    if (
+      bookData?.activeGambit?.status === "accepted" &&
+      bookData.moves.length === 0 &&
+      ctx.state.moves.length <= 12 &&
+      rawAnalysis.bestMove
+    ) {
+      const followUpUci = rawAnalysis.bestMove;
+      const followUpSan = uciToSan(ctx.state.fen, followUpUci);
+      bookData = {
+        ...bookData,
+        moves: [
+          {
+            uci: followUpUci,
+            san: followUpSan,
+            name: `${bookData.activeGambit.name} Follow-Up`,
+            category: "gambit",
+            isGambitFollowUp: true,
+            idea: `Press your accepted ${bookData.activeGambit.name} initiative with ${followUpSan}`
+          }
+        ]
+      };
+    }
+
+    // Case B: Opponent DECLINED our gambit (or Gambits mode) -> scan for sneaky pivots
+    const shouldHuntPivot =
+      settings.openingsEnabled &&
+      openingBook &&
+      (Boolean(bookData?.declinedGambit) || settings.openingStyle === "gambit");
+
+    if (shouldHuntPivot && rawAnalysis.candidates?.length > 0) {
+      const sneaky = openingBook.scanSneakyTactics(ctx.state.fen, rawAnalysis.candidates, {
+        huntAggressively: true
+      });
+      if (sneaky) {
+        const existingMoves = bookData?.moves || [];
+        if (!existingMoves.some((m) => m.uci === sneaky.uci)) {
+          const pivotLabel = bookData?.declinedGambit
+            ? `${bookData.declinedGambit.name} Declined → Sneaky Pivot`
+            : bookData?.opening || "Tactical Gambit Hunt";
+          bookData = {
+            opening: pivotLabel,
+            detectedOpening: bookData?.detectedOpening || pivotLabel,
+            moves: [
+              {
+                uci: sneaky.uci,
+                san: sneaky.san,
+                name: `Sneaky Trap (${sneaky.san})`,
+                category: "gambit",
+                isGambitPivot: true,
+                idea: `Opponent sidestepped initial gambit — pivot into ${sneaky.motifs.join(", ")}`
+              },
+              ...existingMoves
+            ],
+            allMoves: bookData?.allMoves || [],
+            activeGambit: null,
+            declinedGambit: bookData?.declinedGambit || null,
+            sneakyPivot: sneaky
+          };
+        }
+      }
+    }
+
+    let humanInsight = null;
+    if (settings.humanModeEnabled && humanAnalyzer) {
+      humanInsight = humanAnalyzer.evaluateHumanPosition(
+        ctx.state.fen,
+        rawAnalysis,
+        settings.humanRating,
+        {
+          openingsEnabled: settings.openingsEnabled,
+          openingStyle: settings.openingStyle,
+          moveList: ctx.state.moves,
+          playerColor: ctx.targetColor,
+          bookData,
+          maiaData: ctx.maiaData || null,
+          blunderGuardEnabled: settings.blunderGuardEnabled
+        }
+      );
+    }
+
+    const sanitized = sanitizeForOverlay(ctx.state.fen, rawAnalysis, bookData, humanInsight);
+
+    // Save snapshot for zero-cost move-quality badge once player moves
+    if (isFinal || !lastTurnSnapshot || lastTurnSnapshot.fen !== ctx.state.fen) {
+      lastTurnSnapshot = {
+        fen: ctx.state.fen,
+        placement: ctx.state.placement,
+        turn: ctx.state.turn,
+        targetColor: ctx.targetColor,
+        analysis: sanitized.analysis,
+        bookData: sanitized.bookData
+      };
+    }
+
+    if (isFinal) {
+      chrome.storage.local
+        .set({
+          lastBookData: sanitized.bookData,
+          lastHumanInsight: sanitized.humanInsight
+        })
+        .catch(() => {});
+    }
+
+    const renderNow = () => {
+      if (ctx.reqId !== requestCounter) return;
+      ctx.hasRenderedOnce = true;
+
+      const sourceTag =
+        settings.humanModeEnabled && sanitized.humanInsight?.engineSource === "maia3"
+          ? `🧠 Maia-3 ~${settings.humanRating}`
+          : ctx.sideBadge;
+
+      overlay.renderAnalysis({
+        ...sanitized.analysis,
+        fen: ctx.state.fen,
+        turn: ctx.state.turn,
+        humanInsight: sanitized.humanInsight,
+        humanModeEnabled: settings.humanModeEnabled,
+        showEngineInHumanMode: settings.showEngineInHumanMode,
+        maxArrows: Number(settings.maxArrows) || 3,
+        sideLabel: sourceTag,
+        bookData: sanitized.bookData,
+        openingResolver: openingBook
+          ? (f, u) => openingBook.getOpeningInfoForMove(f, u)
+          : null
+      });
+    };
+
+    // Human-like pacing: on Human Mode, wait a complexity-scaled natural pause before first reveal
+    if (
+      settings.humanModeEnabled &&
+      settings.humanPacingEnabled &&
+      !ctx.hasRenderedOnce
+    ) {
+      const elapsed = Date.now() - ctx.startedAt;
+      const targetDelay = sanitized.humanInsight?.pacingDelayMs || 700;
+      const remaining = targetDelay - elapsed;
+
+      if (remaining > 60) {
+        cancelPacingTimer();
+        overlay.renderThinking(ctx.sideBadge, "Thinking…");
+        pacingTimer = setTimeout(() => {
+          pacingTimer = null;
+          renderNow();
+        }, remaining);
+        return;
+      }
+    }
+
+    cancelPacingTimer();
+    renderNow();
+  }
+
   async function evaluateBoard() {
     if (isWholeGameRunning) return;
 
     if (!settings.extensionEnabled || !settings.analysisEnabled) {
+      cancelPacingTimer();
       overlay.clear();
       return;
     }
 
     if (posUtils && !posUtils.isAnalyzablePage(window.location.hostname, window.location.pathname)) {
+      cancelPacingTimer();
       overlay.destroy();
       return;
     }
@@ -337,27 +720,51 @@
     const state = extractBoardFen();
     if (!state) return;
 
+    // Lightweight DOM signature short-circuit when nothing changed
+    const boardSig = `${state.placement}|${state.turn}|${state.flipped}|${state.moves.length}`;
+    if (boardSig !== lastObservedBoardSig) {
+      lastObservedBoardSig = boardSig;
+      detectPlayedMoveQuality(state);
+    }
+
+    attachScopedObserver(state.boardEl);
+    overlay.setEvalBarEnabled(settings.evalBarEnabled);
     overlay.attach(state.boardEl, state.flipped);
 
     const targetColor = resolveTargetColor(state.flipped);
     const targetSideName = targetColor === "w" ? "White" : "Black";
 
     if (state.turn !== targetColor) {
-      lastFullFen = null;
+      cancelPacingTimer();
+      lastFullCacheKey = null;
       overlay.renderSideStatus(`Side: ${targetSideName} (Waiting…)`);
       return;
     }
 
     if (!isValidPosition(state.fen)) return;
 
-    const effectiveDepth = Math.max(10, Number(settings.depth) || 15);
-    const cacheKey = `${state.fen}|${state.moves.length}|${settings.humanModeEnabled}|${settings.humanRating}|${settings.openingsEnabled}|${settings.openingStyle}|${effectiveDepth}`;
-    if (cacheKey === lastFullFen) return;
-    lastFullFen = cacheKey;
+    // Scale Stockfish search depth intelligently in Human Mode to avoid wasting CPU
+    const baseDepth = Math.max(10, Number(settings.depth) || 15);
+    const effectiveDepth = settings.humanModeEnabled
+      ? Math.min(baseDepth, settings.humanRating <= 1300 ? 10 : settings.humanRating <= 1800 ? 12 : 14)
+      : baseDepth;
 
-    let bookData =
+    const myOpeningsKey = Array.isArray(settings.myOpenings) ? settings.myOpenings.join(",") : "";
+    const cacheKey = `${state.fen}|${state.moves.length}|${settings.humanModeEnabled}|${settings.humanRating}|${settings.maiaEnabled}|${settings.showEngineInHumanMode}|${settings.blunderGuardEnabled}|${settings.openingsEnabled}|${settings.openingStyle}|${settings.maxArrows}|${myOpeningsKey}|${effectiveDepth}`;
+    if (cacheKey === lastFullCacheKey) return;
+    lastFullCacheKey = cacheKey;
+
+    cancelPacingTimer();
+
+    const baseBookData =
       settings.openingsEnabled && openingBook
-        ? openingBook.lookupBook(state.fen, settings.openingStyle, state.moves, targetColor)
+        ? openingBook.lookupBook(
+            state.fen,
+            settings.openingStyle,
+            state.moves,
+            targetColor,
+            settings.myOpenings
+          )
         : null;
 
     const reqId = ++requestCounter;
@@ -365,13 +772,82 @@
       ? `${targetSideName} · Human ~${settings.humanRating}`
       : `Side: ${targetSideName}`;
 
-    overlay.renderThinking(sideBadge);
+    overlay.renderThinking(sideBadge, settings.humanModeEnabled ? "Thinking…" : "…");
+
+    const ctx = {
+      reqId,
+      state,
+      targetColor,
+      sideBadge,
+      baseBookData,
+      maiaData: null,
+      latestAnalysis: null,
+      startedAt: Date.now(),
+      hasRenderedOnce: false
+    };
+    activeStreamCtx = ctx;
+
+    // Fire Maia-3 local ONNX inference in parallel when Human Mode + Maia enabled
+    if (settings.humanModeEnabled && settings.maiaEnabled) {
+      chrome.runtime
+        .sendMessage({
+          type: "MAIA_EVALUATE",
+          fen: state.fen,
+          eloSelf: settings.humanRating,
+          eloOppo: settings.humanRating,
+          topK: 8
+        })
+        .then((res) => {
+          if (reqId !== requestCounter) return;
+          if (res?.success && res.maia) {
+            ctx.maiaData = res.maia;
+            // If Stockfish already returned (or even before it finishes), refresh human options
+            if (ctx.latestAnalysis) {
+              handleAnalysisUpdate(ctx, ctx.latestAnalysis, true);
+            } else if (!settings.blunderGuardEnabled) {
+              // If blunder guard is off, we can display Maia moves immediately (respecting pacing)
+              handleAnalysisUpdate(
+                ctx,
+                {
+                  bestMove: res.maia.topMoves[0]?.uci || null,
+                  scoreType: "cp",
+                  scoreValue: Math.round((res.maia.expectedScore - 0.5) * 400),
+                  depth: 1,
+                  candidates: []
+                },
+                false
+              );
+            }
+          }
+        })
+        .catch(() => {});
+    }
 
     const needMultiPv =
       settings.humanModeEnabled ||
       settings.openingsEnabled ||
-      Boolean(bookData?.declinedGambit);
+      Boolean(baseBookData?.declinedGambit);
 
+    // Start streaming Stockfish evaluation for instant progressive depth updates
+    const port = ensureStreamPort();
+    if (port) {
+      try {
+        port.postMessage({
+          type: "START_STREAM",
+          requestId: reqId,
+          fen: state.fen,
+          depth: effectiveDepth,
+          maxTimeMs: 2500,
+          multiPv: needMultiPv ? 5 : 1,
+          includeShallow: true
+        });
+        return;
+      } catch {
+        streamPort = null;
+      }
+    }
+
+    // One-shot fallback if port unavailable
     try {
       const response = await chrome.runtime.sendMessage({
         type: "ANALYZE_FEN",
@@ -380,104 +856,10 @@
         maxTimeMs: 2500,
         multiPv: needMultiPv ? 5 : 1
       });
-
-      if (reqId !== requestCounter || !response?.success || !response.analysis) return;
-
-      // Case A: Opponent ACCEPTED our gambit, and we stepped out of static book -> continue attacking
-      if (
-        bookData?.activeGambit?.status === "accepted" &&
-        bookData.moves.length === 0 &&
-        state.moves.length <= 12 &&
-        response.analysis.bestMove
-      ) {
-        const followUpUci = response.analysis.bestMove;
-        const followUpSan = uciToSan(state.fen, followUpUci);
-        bookData = {
-          ...bookData,
-          moves: [
-            {
-              uci: followUpUci,
-              san: followUpSan,
-              name: `${bookData.activeGambit.name} Follow-Up`,
-              category: "gambit",
-              isGambitFollowUp: true,
-              idea: `Press your accepted ${bookData.activeGambit.name} initiative with ${followUpSan}`
-            }
-          ]
-        };
+      if (reqId === requestCounter && response?.success && response.analysis) {
+        handleAnalysisUpdate(ctx, response.analysis, true);
       }
-
-      // Case B: Opponent DECLINED/DEVIATED from our gambit (or Gambits mode is active) ->
-      // Dynamically scan Stockfish MultiPV candidates for a sneaky trap, sacrifice, or secondary pawn gambit
-      const shouldHuntPivot =
-        settings.openingsEnabled &&
-        openingBook &&
-        (Boolean(bookData?.declinedGambit) || settings.openingStyle === "gambit");
-
-      if (shouldHuntPivot && response.analysis.candidates?.length > 0) {
-        const sneaky = openingBook.scanSneakyTactics(state.fen, response.analysis.candidates, {
-          huntAggressively: true
-        });
-
-        if (sneaky) {
-          const existingMoves = bookData?.moves || [];
-          const alreadyListed = existingMoves.some((m) => m.uci === sneaky.uci);
-
-          if (!alreadyListed) {
-            const pivotLabel = bookData?.declinedGambit
-              ? `${bookData.declinedGambit.name} Declined → Sneaky Pivot`
-              : bookData?.opening || "Tactical Gambit Hunt";
-
-            bookData = {
-              opening: pivotLabel,
-              moves: [
-                {
-                  uci: sneaky.uci,
-                  san: sneaky.san,
-                  name: `Sneaky Trap (${sneaky.san})`,
-                  category: "gambit",
-                  isGambitPivot: true,
-                  idea: `Opponent sidestepped initial gambit — pivot into ${sneaky.motifs.join(", ")}`
-                },
-                ...existingMoves
-              ],
-              allMoves: bookData?.allMoves || [],
-              activeGambit: null,
-              declinedGambit: bookData?.declinedGambit || null,
-              sneakyPivot: sneaky
-            };
-          }
-        }
-      }
-
-      await chrome.storage.local.set({ lastBookData: bookData });
-
-      let humanInsight = null;
-      if (settings.humanModeEnabled && humanAnalyzer) {
-        humanInsight = humanAnalyzer.evaluateHumanPosition(
-          state.fen,
-          response.analysis,
-          settings.humanRating,
-          {
-            openingsEnabled: settings.openingsEnabled,
-            openingStyle: settings.openingStyle,
-            moveList: state.moves,
-            playerColor: targetColor,
-            bookData
-          }
-        );
-        await chrome.storage.local.set({ lastHumanInsight: humanInsight });
-      }
-
-      overlay.renderAnalysis({
-        ...response.analysis,
-        humanInsight,
-        sideLabel: sideBadge,
-        bookData
-      });
-    } catch {
-      // Service worker reloading or tab navigating
-    }
+    } catch {}
   }
 
   async function runWholeGameHumanAnalysis() {
@@ -522,7 +904,7 @@
     }
 
     const evaluatedRecords = [];
-    const reviewDepth = Math.max(10, Math.min(14, settings.depth));
+    const reviewDepth = Math.max(10, Math.min(13, settings.depth));
 
     try {
       for (let i = 0; i < targetPlies.length; i++) {
@@ -536,14 +918,27 @@
           }
         });
 
-        const res = await chrome.runtime.sendMessage({
-          type: "ANALYZE_FEN",
-          fen: item.fen,
-          depth: reviewDepth,
-          maxTimeMs: 400,
-          multiPv: 4,
-          silent: true
-        });
+        const [res, maiaRes] = await Promise.all([
+          chrome.runtime.sendMessage({
+            type: "ANALYZE_FEN",
+            fen: item.fen,
+            depth: reviewDepth,
+            maxTimeMs: 420,
+            multiPv: 4,
+            silent: true
+          }),
+          settings.maiaEnabled
+            ? chrome.runtime
+                .sendMessage({
+                  type: "MAIA_EVALUATE",
+                  fen: item.fen,
+                  eloSelf: settings.humanRating,
+                  eloOppo: settings.humanRating,
+                  topK: 5
+                })
+                .catch(() => null)
+            : Promise.resolve(null)
+        ]);
 
         if (res?.success && res.analysis) {
           const candidates = res.analysis.candidates || [];
@@ -596,8 +991,9 @@
           evaluatedRecords.push({
             ...item,
             analysis: res.analysis,
+            maiaData: maiaRes?.success ? maiaRes.maia : null,
             bestUci: res.analysis.bestMove,
-            bestSan: topCand ? topCand.move : res.analysis.bestMove,
+            bestSan: uciToSan(item.fen, res.analysis.bestMove),
             playedCpLoss
           });
         }
@@ -617,14 +1013,38 @@
       return { success: true, report };
     } finally {
       isWholeGameRunning = false;
-      lastFullFen = null;
+      lastFullCacheKey = null;
       evaluateBoard();
     }
   }
 
   function scheduleEvaluation() {
     clearTimeout(debounceTimer);
-    debounceTimer = setTimeout(evaluateBoard, 150);
+    debounceTimer = setTimeout(evaluateBoard, 130);
+  }
+
+  // Scope MutationObserver to board + move list instead of observing clock ticks across document.body
+  function attachScopedObserver(boardEl) {
+    if (!domObserver) return;
+    const moveContainer = findMoveListContainer();
+    const desired = [boardEl, moveContainer].filter(Boolean);
+    const needsRebind =
+      desired.length > 0 &&
+      (desired.some((el) => !observedTargets.has(el)) || observedTargets.has(document.body));
+
+    if (!needsRebind) return;
+
+    domObserver.disconnect();
+    observedTargets.clear();
+    for (const target of desired) {
+      domObserver.observe(target, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ["class", "style", "orientation"]
+      });
+      observedTargets.add(target);
+    }
   }
 
   async function bootstrap() {
@@ -635,15 +1055,24 @@
       }
     } catch {}
 
-    const observer = new MutationObserver(scheduleEvaluation);
-    observer.observe(document.body, {
-      childList: true,
-      subtree: true,
-      attributes: true,
-      attributeFilter: ["class", "style", "orientation"]
+    domObserver = new MutationObserver(scheduleEvaluation);
+    const initialBoard = findBoard();
+    if (initialBoard) {
+      attachScopedObserver(initialBoard);
+    } else {
+      domObserver.observe(document.body, { childList: true, subtree: true });
+      observedTargets.add(document.body);
+    }
+
+    // Fallback shortcut inside page in case Chrome command key isn't focused
+    window.addEventListener("keydown", (e) => {
+      if (e.altKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase() === "a") {
+        e.preventDefault();
+        chrome.storage.local.set({ analysisEnabled: !settings.analysisEnabled }).catch(() => {});
+      }
     });
 
-    setInterval(evaluateBoard, 600);
+    setInterval(evaluateBoard, 750);
     evaluateBoard();
   }
 
@@ -652,15 +1081,17 @@
       settings = { ...settings, ...msg.settings };
 
       if (!settings.extensionEnabled) {
+        cancelPacingTimer();
         chrome.runtime.sendMessage({ type: "STOP_ANALYSIS" }).catch(() => {});
         overlay.destroy();
-        lastFullFen = null;
+        lastFullCacheKey = null;
         return false;
       }
 
+      overlay.setEvalBarEnabled(settings.evalBarEnabled);
       overlay.setVisible(settings.analysisEnabled);
       if (settings.analysisEnabled) {
-        lastFullFen = null;
+        lastFullCacheKey = null;
         evaluateBoard();
       }
       return false;

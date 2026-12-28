@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Local Chess Analyzer</title>
+  <title>Local Analyzer Pro</title>
   <link rel="stylesheet" href="popup.css" />
 </head>
 <body>
@@ -11,8 +11,8 @@
     <header class="popup-header">
       <div class="popup-brand">
         <span style="font-size: 20px; line-height: 1; color: #22c55e;">♞</span>
-        <h1 class="popup-title">Chess Analyzer</h1>
-        <span class="badge">Local WASM</span>
+        <h1 class="popup-title">Analyzer Pro</h1>
+        <span class="badge">v2.0</span>
       </div>
       <label class="toggle-switch">
         <input type="checkbox" id="enabled-toggle" checked />
@@ -21,21 +21,32 @@
     </header>
 
     <main class="popup-content">
-      <!-- Overlay Toggle -->
+      <!-- Overlay + Eval Bar Toggles -->
       <section class="settings-section">
         <div class="setting-row">
           <div class="setting-label">
-            <label for="analysis-toggle">Board Overlay</label>
-            <span class="setting-description">Show arrows and evaluation on board</span>
+            <label for="analysis-toggle">Board Overlay <span class="kbd">Alt+A</span></label>
+            <span class="setting-description">Arrows, hover opening names &amp; move badges</span>
           </div>
           <label class="toggle-switch">
             <input type="checkbox" id="analysis-toggle" checked />
             <span class="toggle-slider"></span>
           </label>
         </div>
+
+        <div class="setting-row" style="margin-top: 9px;">
+          <div class="setting-label">
+            <label for="eval-bar-toggle">Vertical Eval Bar</label>
+            <span class="setting-description">White/Black advantage bar along board edge</span>
+          </div>
+          <label class="toggle-switch">
+            <input type="checkbox" id="eval-bar-toggle" checked />
+            <span class="toggle-slider"></span>
+          </label>
+        </div>
       </section>
 
-      <!-- Side Selection: White / Black / Auto -->
+      <!-- Side Selection -->
       <section class="settings-section">
         <div class="setting-row setting-row-vertical">
           <div class="setting-label">
@@ -55,7 +66,7 @@
         <div class="setting-row">
           <div class="setting-label">
             <label for="openings-toggle">Openings &amp; Gambits</label>
-            <span class="setting-description">Show multi-arrow repertoire &amp; gambit traps</span>
+            <span class="setting-description">Hover any arrow to see opening name &amp; line</span>
           </div>
           <label class="toggle-switch">
             <input type="checkbox" id="openings-toggle" checked />
@@ -70,6 +81,31 @@
             <button type="button" class="seg-btn" data-style="gambit">⚡ Gambits</button>
           </div>
 
+          <div class="compact-row">
+            <span class="compact-label">Max Arrows</span>
+            <div class="pill-group" id="max-arrows-selector">
+              <button type="button" class="mini-pill" data-max="2">2</button>
+              <button type="button" class="mini-pill active" data-max="3">3</button>
+              <button type="button" class="mini-pill" data-max="4">4</button>
+              <button type="button" class="mini-pill" data-max="0">All</button>
+            </div>
+          </div>
+
+          <!-- Collapsible "My Openings" Repertoire Filter -->
+          <details class="repertoire-details">
+            <summary class="repertoire-summary">
+              <span>My Openings Filter</span>
+              <span id="repertoire-count" class="rep-count">All</span>
+            </summary>
+            <div class="repertoire-body">
+              <div class="rep-group-label">White Repertoire</div>
+              <div id="rep-white-pills" class="rep-pills"></div>
+              <div class="rep-group-label" style="margin-top: 6px;">Black Repertoire</div>
+              <div id="rep-black-pills" class="rep-pills"></div>
+              <button type="button" id="clear-repertoire-btn" class="btn-subtle">Reset to All Openings</button>
+            </div>
+          </details>
+
           <div class="arrow-legend">
             <span><i class="dot cyan"></i>Engine</span>
             <span><i class="dot amber"></i>Human</span>
@@ -81,12 +117,12 @@
         </div>
       </section>
 
-      <!-- Engine Strength -->
+      <!-- Stockfish Depth -->
       <section class="settings-section">
         <div class="setting-row setting-row-vertical">
           <div class="setting-label">
             <label for="depth-input">Stockfish Depth (<span id="depth-num">15</span>)</label>
-            <span class="setting-description">Search depth for optimal baseline</span>
+            <span class="setting-description">Streaming depth for baseline &amp; Blunder Guard</span>
           </div>
           <div class="input-with-value">
             <input type="range" id="depth-input" min="1" max="20" value="15" class="range-input" />
@@ -95,12 +131,12 @@
         </div>
       </section>
 
-      <!-- Human Mode Section -->
+      <!-- Human Coach Mode (Maia-3 + 2-3 Natural Human Moves, No Quiz, No Safe Alt) -->
       <section class="settings-section human-section">
         <div class="setting-row">
           <div class="setting-label">
-            <label for="human-mode-toggle">Human Mode</label>
-            <span class="setting-description">Simulate &amp; explain moves at your rating</span>
+            <label for="human-mode-toggle">Human Coach Mode</label>
+            <span class="setting-description">2–3 natural human options + positional notes</span>
           </div>
           <label class="toggle-switch">
             <input type="checkbox" id="human-mode-toggle" />
@@ -109,10 +145,22 @@
         </div>
 
         <div id="human-controls" class="human-controls" style="display: none;">
-          <div class="setting-row setting-row-vertical" style="margin-top: 10px;">
+          <!-- Maia-3 Engine Status -->
+          <div class="maia-status-bar" id="maia-status-bar">
+            <div class="maia-status-left">
+              <span id="maia-dot" class="status-dot"></span>
+              <span id="maia-status-text">Checking Maia-3 5M…</span>
+            </div>
+            <label class="mini-check" title="Use Maia-3 neural model when installed">
+              <input type="checkbox" id="maia-toggle" checked />
+              <span>Maia-3</span>
+            </label>
+          </div>
+
+          <div class="setting-row setting-row-vertical">
             <div class="setting-label">
               <label for="human-rating-input">Target Human Rating</label>
-              <span class="setting-description" id="human-rating-tier">Intermediate Club Player</span>
+              <span class="setting-description" id="human-rating-tier">Intermediate (1200–1450)</span>
             </div>
             <div class="input-with-value">
               <input
@@ -128,8 +176,27 @@
             </div>
           </div>
 
-          <div class="human-insight-box" id="live-human-insight">
-            Turn on Human Mode on a live or reviewed board to see rating-calibrated move insights.
+          <!-- Compact Human Mode Flags -->
+          <div class="flags-grid">
+            <label class="flag-item" title="Prevents hanging pieces or missing mate-in-2">
+              <input type="checkbox" id="blunder-guard-toggle" checked />
+              <span>Blunder Guard</span>
+            </label>
+            <label class="flag-item" title="Pauses naturally on difficult positions">
+              <input type="checkbox" id="human-pacing-toggle" checked />
+              <span>Human Pacing</span>
+            </label>
+            <label class="flag-item" title="Also show Stockfish cyan arrow in Human Mode">
+              <input type="checkbox" id="show-engine-human-toggle" />
+              <span>Engine Arrow</span>
+            </label>
+          </div>
+
+          <!-- 2-3 Natural Human Move Options -->
+          <div id="human-options-list" class="human-options-list">
+            <div class="human-insight-box" id="live-human-insight">
+              Open a chess board to see 2–3 natural human move options and positional ideas.
+            </div>
           </div>
 
           <button type="button" id="analyze-game-btn" class="btn-human">
@@ -147,7 +214,7 @@
         </div>
       </section>
 
-      <!-- Last Evaluation Card -->
+      <!-- Engine Evaluation Card -->
       <section class="settings-section">
         <div class="eval-card">
           <div class="eval-header">

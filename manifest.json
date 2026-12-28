@@ -1,9 +1,9 @@
 {
   "manifest_version": 3,
-  "name": "Local Chess Analysis Overlay",
-  "version": "1.2.0",
+  "name": "Local Analyzer Pro",
+  "version": "2.0.0",
   "minimum_chrome_version": "109",
-  "description": "Local Stockfish WASM chess analyzer with multi-arrow openings, gambits, side lock, and Human Mode.",
+  "description": "Local Stockfish WASM + Maia-3 human-move chess analyzer with expanded opening book, hover opening tooltips, eval bar, and human pacing.",
   "permissions": ["activeTab", "storage", "offscreen"],
   "host_permissions": ["*://*.chess.com/*", "*://*.lichess.org/*"],
   "background": {
@@ -25,11 +25,19 @@
   ],
   "action": {
     "default_popup": "popup/popup.html",
-    "default_title": "Local Chess Analysis"
+    "default_title": "Local Analyzer Pro"
+  },
+  "commands": {
+    "toggle-overlay": {
+      "suggested_key": {
+        "default": "Alt+A"
+      },
+      "description": "Toggle the chess analysis overlay on/off"
+    }
   },
   "web_accessible_resources": [
     {
-      "resources": ["engine/*"],
+      "resources": ["engine/*", "models/*"],
       "matches": ["*://*.chess.com/*", "*://*.lichess.org/*"]
     }
   ],
