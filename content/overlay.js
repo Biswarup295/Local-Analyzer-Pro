@@ -789,7 +789,9 @@ class ChessBoardOverlay {
         const pctLabel = `${Math.round(opt.probabilityPct)}%`;
         const openName = resolveOpeningName(opt.uci, opt.bookEntry?.name || null);
         const sourceTag =
-          opt.source === "maia3"
+          opt.source === "anti-repeat"
+            ? `Breaks Loop`
+            : opt.source === "maia3"
             ? `Maia-3 · ${pctLabel}`
             : opt.source === "blunder-guard"
             ? `Blunder Guard`

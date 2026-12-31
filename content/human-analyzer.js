@@ -12,6 +12,10 @@
 
   const PIECE_VALUES = { p: 1, n: 3, b: 3, r: 5, q: 9, k: 100 };
 
+  function getRepetitionKey(fen) {
+    return String(fen || "").trim().split(/\s+/).slice(0, 4).join(" ");
+  }
+
   function toCentipawns(scoreType, scoreValue) {
     if (scoreType === "mate") {
       return scoreValue > 0 ? 10000 - scoreValue * 10 : -10000 - scoreValue * 10;
@@ -457,11 +461,122 @@
     return Math.max(180, Math.min(3600, Math.round(scaled + jitter)));
   }
 
+  // Detect if playing uciMove triggers a 3-fold draw, repeats a prior position, or lets the opponent dodge into a repetition loop
+  function analyzeMoveRepetition(fen, uciMove, historyCtx) {
+    const empty = {
+      directThreefold: false,
+      allowsOppThreefold: false,
+      directRepeat: false,
+      allowsOppPingPong: false,
+      isSameAsLastOwnMove: false,
+      countAfter: 0
+    };
+    if (!historyCtx || !historyCtx.positionCounts || historyCtx.positionCounts.size === 0) {
+      return empty;
+    }
+    if (typeof Chess === "undefined" || !uciMove || uciMove.length < 4) return empty;
+
+    const { positionCounts, currentKey, currentRepeatCount = 1, lastOwnUci = null } = historyCtx;
+    const isSameAsLastOwnMove = Boolean(lastOwnUci && uciMove === lastOwnUci);
+
+    try {
+      const g = new Chess(fen);
+      const m = g.move({
+        from: uciMove.slice(0, 2),
+        to: uciMove.slice(2, 4),
+        promotion: uciMove[4] ? uciMove[4].toLowerCase() : undefined
+      });
+      if (!m) return empty;
+      if (g.in_checkmate()) return empty; // Checkmate beats any repetition!
+
+      const afterKey = getRepetitionKey(g.fen());
+      const countAfter = positionCounts.get(afterKey) || 0;
+      const directThreefold = countAfter >= 2;
+      const directRepeat = countAfter >= 1;
+
+      let allowsOppThreefold = false;
+      let allowsOppPingPong = false;
+
+      // Only scan opponent replies when we've seen at least one repeat or the same move is being re-played
+      if (currentRepeatCount >= 2 || directRepeat || isSameAsLastOwnMove) {
+        const oppMoves = g.moves({ verbose: true });
+        for (const opp of oppMoves) {
+          g.move(opp);
+          const oppKey = getRepetitionKey(g.fen());
+          g.undo();
+
+          const oppSeen = positionCounts.get(oppKey) || 0;
+          if (oppSeen >= 2) {
+            allowsOppThreefold = true;
+            allowsOppPingPong = true;
+            break;
+          }
+          if (oppKey === currentKey && currentRepeatCount >= 1) {
+            allowsOppPingPong = true;
+          }
+        }
+      }
+
+      return {
+        directThreefold,
+        allowsOppThreefold,
+        directRepeat,
+        allowsOppPingPong,
+        isSameAsLastOwnMove,
+        countAfter
+      };
+    } catch {
+      return empty;
+    }
+  }
+
+  // Fallback guard for pure Engine Mode if move-list history wasn't synced to startpos
+  function selectNonRepeatingEngineCandidate(fen, candidates, historyCtx) {
+    if (!Array.isArray(candidates) || candidates.length === 0 || !historyCtx?.positionCounts?.size) {
+      return { bestCand: candidates?.[0] || null, avoidedRepetition: false };
+    }
+
+    const top = candidates[0];
+    const topCp = toCentipawns(top.scoreType, top.scoreValue);
+    // If clearly losing, keep repetition draw save!
+    if (topCp <= -120) {
+      return { bestCand: top, avoidedRepetition: false };
+    }
+
+    const topRep = analyzeMoveRepetition(fen, top.move, historyCtx);
+    const isTopRepeating =
+      topRep.directThreefold ||
+      topRep.allowsOppThreefold ||
+      (topCp >= 40 && (topRep.directRepeat || (topRep.allowsOppPingPong && topRep.isSameAsLastOwnMove)));
+
+    if (!isTopRepeating) {
+      return { bestCand: top, avoidedRepetition: false };
+    }
+
+    // Look for a safe non-repeating candidate that keeps the advantage (or stays non-losing)
+    for (let i = 1; i < candidates.length; i++) {
+      const c = candidates[i];
+      const cp = toCentipawns(c.scoreType, c.scoreValue);
+      const rep = analyzeMoveRepetition(fen, c.move, historyCtx);
+      if (rep.directThreefold || rep.allowsOppThreefold) continue;
+      if (topCp >= 60 && rep.directRepeat) continue;
+
+      // Accept alternative as long as it doesn't blunder into a lost position
+      const acceptable = topCp >= 80 ? cp >= 25 : cp >= -45;
+      if (acceptable) {
+        return { bestCand: c, avoidedRepetition: true };
+      }
+    }
+
+    return { bestCand: top, avoidedRepetition: false };
+  }
+
   // Main evaluator: returns 2–3 natural human options (NO Quiz Mode, NO Safe Alt)
   function evaluateHumanPosition(fen, analysis, rating, options = {}) {
     const profile = getRatingProfile(rating);
     const maiaData = options.maiaData || null;
     const blunderGuardEnabled = options.blunderGuardEnabled !== false;
+    const historyCtx = options.historyCtx || null;
     const plyCount = Array.isArray(options.moveList) ? options.moveList.length : 0;
 
     const bookLookup =
@@ -496,6 +611,14 @@
     const sfTopCp = sfTop ? toCentipawns(sfTop.scoreType, sfTop.scoreValue) : 0;
     const sfTopIsMateWin = Boolean(sfTop && sfTop.scoreType === "mate" && sfTop.scoreValue > 0);
 
+    // Repetition policy: avoid repeating draws when winning or fighting; allow perpetual check when losing
+    const avoidRepetition =
+      sfTopIsMateWin ||
+      sfTopCp >= 35 ||
+      (sfCandidates.length === 0 && (maiaData?.expectedScore ?? 0.5) >= 0.52);
+    const avoidThreefoldDraw = sfTopIsMateWin || sfTopCp > -85;
+    const preferPerpetualSave = !sfTopIsMateWin && sfCandidates.length > 0 && sfTopCp <= -130;
+
     for (const c of sfCandidates) {
       const cp = toCentipawns(c.scoreType, c.scoreValue);
       sfMap.set(c.move, {
@@ -509,12 +632,15 @@
     let selectedOptions = [];
     let engineSource = "heuristic";
     let blunderGuardFiltered = 0;
+    let repetitionFiltered = 0;
 
     // ==================== PATH A: MAIA-3 NEURAL HUMAN ENGINE ====================
     if (maiaData?.topMoves && maiaData.topMoves.length > 0) {
       engineSource = "maia3";
 
       const maiaPool = [];
+      const blockedRepeatPool = [];
+
       for (const mm of maiaData.topMoves) {
         const features = inspectMoveFeatures(fen, mm.uci, bookLookup, sfMap.get(mm.uci) || null);
         if (!features.isLegal) continue; // Strict legality guarantee
@@ -524,22 +650,18 @@
 
         // Blunder Guard: filter out moves that clearly hang mate or drop huge material vs Stockfish top
         if (blunderGuardEnabled && sfCandidates.length > 0) {
-          // 1) If Stockfish found a forced mate in 1–2, prioritize not missing trivial checkmate
           if (sfTopIsMateWin && sfTop.scoreValue <= 2 && mm.uci !== sfTop.move && (cpLoss === null || cpLoss > 500)) {
             blunderGuardFiltered++;
             continue;
           }
-          // 2) If Stockfish evaluated this exact move and its loss exceeds our Elo blunder threshold, skip
           if (sfMatch && sfMatch.cpLoss > profile.blunderGuardCp) {
             blunderGuardFiltered++;
             continue;
           }
-          // 3) If Stockfish MultiPV-5 is available and this Maia move isn't in top 5, check if it hangs a piece in 1 ply
           if (!sfMatch && sfCandidates.length >= 3 && mm.probability < 0.35) {
             const worstTop5Loss = sfCandidates[sfCandidates.length - 1]
               ? Math.max(0, sfTopCp - toCentipawns(sfCandidates[sfCandidates.length - 1].scoreType, sfCandidates[sfCandidates.length - 1].scoreValue))
               : 0;
-            // If all top 5 moves are already spread wide and this move wasn't even top 5, run quick hang check
             if (worstTop5Loss <= profile.blunderGuardCp && isObviousOnePlyBlunder(fen, mm.uci)) {
               blunderGuardFiltered++;
               continue;
@@ -547,49 +669,139 @@
           }
         }
 
-        const horizonTag = computeHorizonTag(mm.uci, cpLoss ?? 40, shallowCandidates, sfTopCp);
+        const repInfo = analyzeMoveRepetition(fen, mm.uci, historyCtx);
+        let horizonTag = computeHorizonTag(mm.uci, cpLoss ?? 40, shallowCandidates, sfTopCp);
+        let positionalNote = features.positionalNote;
+        let sortWeight = mm.probability;
+
+        const isThreefoldRisk = repInfo.directThreefold || repInfo.allowsOppThreefold;
+        const isLoopRisk =
+          repInfo.directRepeat ||
+          (repInfo.allowsOppPingPong && (repInfo.isSameAsLastOwnMove || (historyCtx?.currentRepeatCount || 1) >= 2));
+
+        if (preferPerpetualSave && (isThreefoldRisk || repInfo.allowsOppPingPong)) {
+          horizonTag = { id: "perpetual-save", label: "Draw Save", warning: false };
+          positionalNote = `Perpetual repetition saves a draw from a worse position (${features.san})`;
+          sortWeight = Math.max(sortWeight, 0.45);
+        } else if (avoidThreefoldDraw && isThreefoldRisk) {
+          repetitionFiltered++;
+          blockedRepeatPool.push({
+            uci: mm.uci,
+            san: features.san,
+            probability: mm.probability,
+            probabilityPct: mm.probabilityPct,
+            sortWeight: mm.probability * 0.01,
+            source: "maia3",
+            cpLoss: cpLoss ?? 0,
+            knownCpLoss: cpLoss !== null,
+            pv: sfMatch?.pv || mm.uci,
+            ponder: sfMatch?.ponder || null,
+            horizonTag: { id: "repetition-draw", label: "3-Fold Draw", warning: true },
+            positionalNote: "Warning: allows threefold repetition draw",
+            tags: features.tags,
+            bookEntry: features.bookEntry
+          });
+          continue;
+        } else if (avoidRepetition && isLoopRisk) {
+          repetitionFiltered++;
+          sortWeight = mm.probability * 0.05;
+          horizonTag = { id: "repeat-loop", label: "Repeats", warning: true };
+          positionalNote = `Repeats a previous position — prefer a non-repeating progress move`;
+        }
 
         maiaPool.push({
           uci: mm.uci,
           san: features.san,
           probability: mm.probability,
           probabilityPct: mm.probabilityPct,
+          sortWeight,
           source: "maia3",
           cpLoss: cpLoss ?? 0,
           knownCpLoss: cpLoss !== null,
           pv: sfMatch?.pv || mm.uci,
           ponder: sfMatch?.ponder || null,
           horizonTag,
-          positionalNote: features.positionalNote,
+          positionalNote,
           tags: features.tags,
           bookEntry: features.bookEntry
         });
       }
 
-      // If Blunder Guard filtered everything (sharp forced tactic), fall back to Stockfish #1 + highest non-blunder
-      if (maiaPool.length === 0 && sfTop) {
-        const f = inspectMoveFeatures(fen, sfTop.move, bookLookup, sfTop);
-        if (f.isLegal) {
+      // If repetition filtering or ping-pong demotion affected Maia's top moves, inject Stockfish's best non-repeating progress moves
+      if (repetitionFiltered > 0 && avoidThreefoldDraw && sfCandidates.length > 0) {
+        for (const sfCand of sfCandidates) {
+          if (maiaPool.some((m) => m.uci === sfCand.move)) continue;
+          const cp = toCentipawns(sfCand.scoreType, sfCand.scoreValue);
+          const cpLoss = Math.max(0, sfTopCp - cp);
+          if (blunderGuardEnabled && cpLoss > profile.blunderGuardCp) continue;
+
+          const repInfo = analyzeMoveRepetition(fen, sfCand.move, historyCtx);
+          if (repInfo.directThreefold || repInfo.allowsOppThreefold) continue;
+          if (avoidRepetition && repInfo.directRepeat) continue;
+
+          const f = inspectMoveFeatures(fen, sfCand.move, bookLookup, sfCand);
+          if (!f.isLegal) continue;
+
+          const rawProb = maiaData.moveProbs?.[sfCand.move] || 0.12;
           maiaPool.push({
-            uci: sfTop.move,
+            uci: sfCand.move,
             san: f.san,
-            probability: maiaData.moveProbs?.[sfTop.move] || 0.25,
-            probabilityPct: Math.round((maiaData.moveProbs?.[sfTop.move] || 0.25) * 1000) / 10,
-            source: "blunder-guard",
-            cpLoss: 0,
+            probability: Math.max(rawProb, 0.28),
+            probabilityPct: Math.round(Math.max(rawProb, 0.28) * 1000) / 10,
+            sortWeight: Math.max(rawProb, 0.42),
+            source: "anti-repeat",
+            cpLoss,
             knownCpLoss: true,
-            pv: sfTop.pv || sfTop.move,
-            ponder: sfTop.ponder || null,
-            horizonTag: { id: "blunder-guard", label: "Blunder Guard", warning: false },
-            positionalNote: `Avoids a tactical blunder — ${f.positionalNote}`,
+            pv: sfCand.pv || sfCand.move,
+            ponder: sfCand.ponder || null,
+            horizonTag: { id: "anti-repeat", label: "Breaks Loop", warning: false },
+            positionalNote: `Breaks repetition loop to press for a win — ${f.positionalNote}`,
             tags: f.tags,
             bookEntry: f.bookEntry
           });
+          if (maiaPool.filter((m) => m.sortWeight >= 0.15).length >= 3) break;
         }
       }
 
+      // If Blunder Guard or Repetition Guard left the pool empty, fall back safely
+      if (maiaPool.length === 0) {
+        const { bestCand } = selectNonRepeatingEngineCandidate(fen, sfCandidates, historyCtx);
+        const fallbackCand = bestCand || sfTop;
+        if (fallbackCand) {
+          const f = inspectMoveFeatures(fen, fallbackCand.move, bookLookup, fallbackCand);
+          if (f.isLegal) {
+            maiaPool.push({
+              uci: fallbackCand.move,
+              san: f.san,
+              probability: maiaData.moveProbs?.[fallbackCand.move] || 0.3,
+              probabilityPct: Math.round((maiaData.moveProbs?.[fallbackCand.move] || 0.3) * 1000) / 10,
+              sortWeight: 1,
+              source: repetitionFiltered > 0 ? "anti-repeat" : "blunder-guard",
+              cpLoss: Math.max(0, sfTopCp - toCentipawns(fallbackCand.scoreType, fallbackCand.scoreValue)),
+              knownCpLoss: true,
+              pv: fallbackCand.pv || fallbackCand.move,
+              ponder: fallbackCand.ponder || null,
+              horizonTag:
+                repetitionFiltered > 0
+                  ? { id: "anti-repeat", label: "Breaks Loop", warning: false }
+                  : { id: "blunder-guard", label: "Blunder Guard", warning: false },
+              positionalNote:
+                repetitionFiltered > 0
+                  ? `Breaks repetition draw to keep winning chances — ${f.positionalNote}`
+                  : `Avoids a tactical blunder — ${f.positionalNote}`,
+              tags: f.tags,
+              bookEntry: f.bookEntry
+            });
+          }
+        } else if (blockedRepeatPool.length > 0) {
+          maiaPool.push(blockedRepeatPool[0]);
+        }
+      }
+
+      maiaPool.sort((a, b) => b.sortWeight - a.sortWeight);
+
       // Take top 3 natural Maia moves (drop ultra-tiny tail < 4% if we already have 2 solid choices)
-      const filtered = maiaPool.filter((m, idx) => idx < 2 || m.probability >= 0.05);
+      const filtered = maiaPool.filter((m, idx) => idx < 2 || m.sortWeight >= 0.05);
       selectedOptions = filtered.slice(0, 3).map((opt, idx) => ({
         ...opt,
         rank: idx + 1
@@ -600,7 +812,6 @@
       const candidatePool = [];
       const seen = new Set();
 
-      // Include shallow candidates first (represents human first-glance intuition)
       if (Array.isArray(shallowCandidates)) {
         for (const sc of shallowCandidates) {
           if (seen.has(sc.move)) continue;
@@ -646,7 +857,6 @@
         }
       }
 
-      // Add a couple of natural CCT moves if pool is thin
       if (candidatePool.length < 3) {
         for (const cct of generateNaturalCctMoves(fen, seen)) {
           seen.add(cct.uci);
@@ -669,11 +879,35 @@
         if (!features.isLegal) continue;
         if (blunderGuardEnabled && cand.cpLoss > profile.blunderGuardCp) continue;
 
-        const horizonTag = computeHorizonTag(cand.move, cand.cpLoss, shallowCandidates, sfTopCp);
+        const repInfo = analyzeMoveRepetition(fen, cand.move, historyCtx);
+        let horizonTag = computeHorizonTag(cand.move, cand.cpLoss, shallowCandidates, sfTopCp);
+        let positionalNote = features.positionalNote;
         let score = -cand.cpLoss + features.humanIntuitionScore * profile.intuitionBonus;
+
         if (cand.fromShallow) score += 22;
         if (horizonTag?.id === "computer-only" && profile.elo < 2000) score -= 55;
         if (horizonTag?.id === "tempting-trap") score -= 120;
+
+        const isThreefoldRisk = repInfo.directThreefold || repInfo.allowsOppThreefold;
+        const isLoopRisk =
+          repInfo.directRepeat ||
+          (repInfo.allowsOppPingPong && (repInfo.isSameAsLastOwnMove || (historyCtx?.currentRepeatCount || 1) >= 2));
+
+        if (preferPerpetualSave && (isThreefoldRisk || repInfo.allowsOppPingPong)) {
+          score += 180;
+          horizonTag = { id: "perpetual-save", label: "Draw Save", warning: false };
+          positionalNote = `Perpetual repetition secures a draw from a worse position`;
+        } else if (avoidThreefoldDraw && isThreefoldRisk) {
+          repetitionFiltered++;
+          score -= 500;
+          horizonTag = { id: "repetition-draw", label: "3-Fold Draw", warning: true };
+          positionalNote = `Warning: leads to a threefold repetition draw`;
+        } else if (avoidRepetition && isLoopRisk) {
+          repetitionFiltered++;
+          score -= 220;
+          horizonTag = { id: "repeat-loop", label: "Repeats", warning: true };
+          positionalNote = `Repeats a previous position instead of making progress`;
+        }
 
         scored.push({
           uci: cand.move,
@@ -684,17 +918,23 @@
           pv: cand.pv,
           ponder: cand.ponder,
           horizonTag,
-          positionalNote: features.positionalNote,
+          positionalNote,
           tags: features.tags,
           bookEntry: features.bookEntry,
+          isThreefoldRisk,
           source: "heuristic"
         });
       }
 
-      scored.sort((a, b) => b.score - a.score);
-      const top3 = scored.slice(0, 3);
+      // Drop 3-fold draw moves if we have safe non-repeating options
+      const nonDrawing = avoidThreefoldDraw
+        ? scored.filter((s) => !s.isThreefoldRisk)
+        : scored;
+      const finalPool = nonDrawing.length > 0 ? nonDrawing : scored;
 
-      // Convert scores into intuitive relative likelihood percentages
+      finalPool.sort((a, b) => b.score - a.score);
+      const top3 = finalPool.slice(0, 3);
+
       const maxScore = top3[0]?.score ?? 0;
       const weights = top3.map((m) => Math.exp((m.score - maxScore) / 75));
       const wSum = weights.reduce((a, b) => a + b, 0) || 1;
@@ -738,10 +978,12 @@
             .join(", ")}`
         : "";
 
+    const repNote =
+      repetitionFiltered > 0 ? ` · Avoided repetition draw` : "";
     const guardNote =
       blunderGuardFiltered > 0 ? ` · Guard filtered ${blunderGuardFiltered} blunder${blunderGuardFiltered > 1 ? "s" : ""}` : "";
 
-    const insightText = `${sourceBadge} ~${profile.elo}: ${primary.san} (${Math.round(primary.probabilityPct)}%) — ${primary.positionalNote}${altSummary}${guardNote}`;
+    const insightText = `${sourceBadge} ~${profile.elo}: ${primary.san} (${Math.round(primary.probabilityPct)}%) — ${primary.positionalNote}${altSummary}${repNote}${guardNote}`;
 
     return {
       rating: profile.elo,
@@ -756,6 +998,7 @@
       isSameAsEngine: primary.uci === best.move,
       wdl: maiaData?.wdl || null,
       blunderGuardFiltered,
+      repetitionFiltered,
       pacingDelayMs,
       insightText
     };
@@ -936,6 +1179,9 @@
 
   global.HumanChessAnalyzer = {
     getRatingProfile,
+    getRepetitionKey,
+    analyzeMoveRepetition,
+    selectNonRepeatingEngineCandidate,
     inspectMoveFeatures,
     computeHumanPacingMs,
     classifyPlayedMove,

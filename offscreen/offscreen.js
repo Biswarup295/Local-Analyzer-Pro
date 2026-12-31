@@ -195,6 +195,8 @@ engine.postMessage("isready");
 function startSearch({
   mode,
   fen,
+  uciMoves,
+  repSig,
   depth,
   maxTimeMs,
   multiPv,
@@ -206,7 +208,8 @@ function startSearch({
   const targetDepth = Math.min(20, Math.max(1, Number(depth) || 15));
   const timeBudget = Math.min(10000, Math.max(150, Number(maxTimeMs) || 2500));
   const desiredMultiPv = Math.min(5, Math.max(1, Number(multiPv) || 1));
-  const cacheKey = `${fen}|d${targetDepth}|pv${desiredMultiPv}`;
+  const safeRepSig = typeof repSig === "string" ? repSig : "";
+  const cacheKey = `${fen}|d${targetDepth}|pv${desiredMultiPv}|r:${safeRepSig}`;
 
   const cached = cacheGet(cacheKey);
   if (cached) {
@@ -264,7 +267,12 @@ function startSearch({
     sendResponse({ started: true, fromCache: false });
   }
 
-  engine.postMessage(`position fen ${fen}`);
+  // Send full UCI move history when available so Stockfish natively detects 2-fold / 3-fold repetitions
+  if (Array.isArray(uciMoves) && uciMoves.length > 0) {
+    engine.postMessage(`position startpos moves ${uciMoves.join(" ")}`);
+  } else {
+    engine.postMessage(`position fen ${fen}`);
+  }
   engine.postMessage(`go depth ${targetDepth} movetime ${timeBudget}`);
 }
 
@@ -279,6 +287,8 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     startSearch({
       mode: "oneshot",
       fen: message.fen,
+      uciMoves: message.uciMoves,
+      repSig: message.repSig,
       depth: message.depth,
       maxTimeMs: message.maxTimeMs,
       multiPv: message.multiPv,
@@ -292,6 +302,8 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     startSearch({
       mode: "stream",
       fen: message.fen,
+      uciMoves: message.uciMoves,
+      repSig: message.repSig,
       depth: message.depth,
       maxTimeMs: message.maxTimeMs,
       multiPv: message.multiPv,

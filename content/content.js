@@ -36,6 +36,11 @@
   // For zero-cost live move-quality feedback after the player moves
   let lastTurnSnapshot = null;
 
+  // Fallback in-session position counter (covers cases where move-list DOM is hidden or out of sync)
+  let sessionUrl = window.location.href;
+  let sessionPositionCounts = new Map();
+  let lastSessionKey = null;
+
   // Streaming port to service worker
   let streamPort = null;
   let activeStreamCtx = null;
@@ -363,6 +368,102 @@
     return { fen, placement, turn, flipped, boardEl, moves };
   }
 
+  function getRepetitionKey(fen) {
+    return String(fen || "").trim().split(/\s+/).slice(0, 4).join(" ");
+  }
+
+  function updateSessionHistory(fen, moves) {
+    const startPlacement = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR";
+    const placement = String(fen || "").split(/\s+/)[0];
+    if (
+      window.location.href !== sessionUrl ||
+      placement === startPlacement ||
+      (Array.isArray(moves) && moves.length <= 1)
+    ) {
+      sessionUrl = window.location.href;
+      sessionPositionCounts = new Map();
+      lastSessionKey = null;
+    }
+
+    const key = getRepetitionKey(fen);
+    if (key && key !== lastSessionKey) {
+      sessionPositionCounts.set(key, (sessionPositionCounts.get(key) || 0) + 1);
+      lastSessionKey = key;
+    }
+  }
+
+  // Reconstruct full UCI history + exact position repetition counts for Stockfish & Maia-3
+  function buildHistoryContext(state, targetColor) {
+    const currentKey = getRepetitionKey(state.fen);
+    updateSessionHistory(state.fen, state.moves);
+
+    let synced = false;
+    let uciMoves = null;
+    let lastOwnUci = null;
+    const replayCounts = new Map();
+
+    if (typeof Chess !== "undefined" && Array.isArray(state.moves) && state.moves.length > 0) {
+      try {
+        const replay = new Chess();
+        const startKey = getRepetitionKey(replay.fen());
+        replayCounts.set(startKey, 1);
+
+        const ucis = [];
+        let ok = true;
+        for (const san of state.moves) {
+          const turnBefore = replay.turn();
+          const m = replay.move(san, { sloppy: true });
+          if (!m) {
+            ok = false;
+            break;
+          }
+          const uci = `${m.from}${m.to}${m.promotion || ""}`;
+          ucis.push(uci);
+          if (turnBefore === targetColor) {
+            lastOwnUci = uci;
+          }
+          const k = getRepetitionKey(replay.fen());
+          replayCounts.set(k, (replayCounts.get(k) || 0) + 1);
+        }
+
+        if (ok) {
+          const replayPlacement = replay.fen().split(/\s+/)[0];
+          if (replayPlacement === state.placement && replay.turn() === state.turn) {
+            synced = true;
+            uciMoves = ucis;
+          }
+        }
+      } catch {}
+    }
+
+    const positionCounts = synced ? replayCounts : new Map(sessionPositionCounts);
+    if (!positionCounts.has(currentKey)) {
+      positionCounts.set(currentKey, 1);
+    }
+
+    const currentRepeatCount = positionCounts.get(currentKey) || 1;
+    const repeatedEntries = [];
+    for (const [k, count] of positionCounts.entries()) {
+      if (count >= 2) {
+        repeatedEntries.push(`${k}#${count}`);
+      }
+    }
+    const repSig =
+      repeatedEntries.length > 0
+        ? `c${currentRepeatCount}|${repeatedEntries.sort().join(";")}`
+        : "";
+
+    return {
+      synced,
+      uciMoves,
+      positionCounts,
+      currentKey,
+      currentRepeatCount,
+      lastOwnUci,
+      repSig
+    };
+  }
+
   function isValidPosition(fen) {
     if (typeof Chess !== "undefined") {
       const validator = new Chess();
@@ -611,11 +712,37 @@
       }
     }
 
+    let effectiveAnalysis = rawAnalysis;
+
+    // If pure Engine Mode (or fallback when UCI history didn't sync), prevent repeating draws while winning
+    if (humanAnalyzer?.selectNonRepeatingEngineCandidate && effectiveAnalysis?.candidates?.length > 1) {
+      const { bestCand, avoidedRepetition } = humanAnalyzer.selectNonRepeatingEngineCandidate(
+        ctx.state.fen,
+        effectiveAnalysis.candidates,
+        ctx.historyCtx
+      );
+      if (avoidedRepetition && bestCand) {
+        effectiveAnalysis = {
+          ...effectiveAnalysis,
+          bestMove: bestCand.move,
+          ponder: bestCand.ponder || null,
+          pv: bestCand.pv || bestCand.move,
+          scoreType: bestCand.scoreType,
+          scoreValue: bestCand.scoreValue
+        };
+      }
+    }
+
     let humanInsight = null;
     if (settings.humanModeEnabled && humanAnalyzer) {
+      // Wait briefly for Maia-3 on intermediate Stockfish depths so arrows don't blink heuristic -> Maia
+      if (settings.maiaEnabled && !ctx.maiaData && !ctx.maiaDone && !isFinal) {
+        return;
+      }
+
       humanInsight = humanAnalyzer.evaluateHumanPosition(
         ctx.state.fen,
-        rawAnalysis,
+        effectiveAnalysis,
         settings.humanRating,
         {
           openingsEnabled: settings.openingsEnabled,
@@ -624,12 +751,13 @@
           playerColor: ctx.targetColor,
           bookData,
           maiaData: ctx.maiaData || null,
-          blunderGuardEnabled: settings.blunderGuardEnabled
+          blunderGuardEnabled: settings.blunderGuardEnabled,
+          historyCtx: ctx.historyCtx
         }
       );
     }
 
-    const sanitized = sanitizeForOverlay(ctx.state.fen, rawAnalysis, bookData, humanInsight);
+    const sanitized = sanitizeForOverlay(ctx.state.fen, effectiveAnalysis, bookData, humanInsight);
 
     // Save snapshot for zero-cost move-quality badge once player moves
     if (isFinal || !lastTurnSnapshot || lastTurnSnapshot.fen !== ctx.state.fen) {
@@ -652,9 +780,19 @@
         .catch(() => {});
     }
 
+    const renderSig = JSON.stringify({
+      best: sanitized.analysis?.bestMove,
+      score: Math.round((sanitized.analysis?.scoreValue || 0) / 15),
+      human: (sanitized.humanInsight?.options || []).map((o) => `${o.uci}:${Math.round(o.probabilityPct)}`),
+      book: (sanitized.bookData?.moves || []).map((m) => m.uci),
+      src: sanitized.humanInsight?.engineSource || "sf"
+    });
+
     const renderNow = () => {
       if (ctx.reqId !== requestCounter) return;
+      if (ctx.hasRenderedOnce && ctx.lastRenderSig === renderSig) return;
       ctx.hasRenderedOnce = true;
+      ctx.lastRenderSig = renderSig;
 
       const sourceTag =
         settings.humanModeEnabled && sanitized.humanInsight?.engineSource === "maia3"
@@ -743,6 +881,8 @@
 
     if (!isValidPosition(state.fen)) return;
 
+    const historyCtx = buildHistoryContext(state, targetColor);
+
     // Scale Stockfish search depth intelligently in Human Mode to avoid wasting CPU
     const baseDepth = Math.max(10, Number(settings.depth) || 15);
     const effectiveDepth = settings.humanModeEnabled
@@ -750,7 +890,7 @@
       : baseDepth;
 
     const myOpeningsKey = Array.isArray(settings.myOpenings) ? settings.myOpenings.join(",") : "";
-    const cacheKey = `${state.fen}|${state.moves.length}|${settings.humanModeEnabled}|${settings.humanRating}|${settings.maiaEnabled}|${settings.showEngineInHumanMode}|${settings.blunderGuardEnabled}|${settings.openingsEnabled}|${settings.openingStyle}|${settings.maxArrows}|${myOpeningsKey}|${effectiveDepth}`;
+    const cacheKey = `${state.fen}|${state.moves.length}|${historyCtx.repSig}|${settings.humanModeEnabled}|${settings.humanRating}|${settings.maiaEnabled}|${settings.showEngineInHumanMode}|${settings.blunderGuardEnabled}|${settings.openingsEnabled}|${settings.openingStyle}|${settings.maxArrows}|${myOpeningsKey}|${effectiveDepth}`;
     if (cacheKey === lastFullCacheKey) return;
     lastFullCacheKey = cacheKey;
 
@@ -780,10 +920,13 @@
       targetColor,
       sideBadge,
       baseBookData,
+      historyCtx,
       maiaData: null,
+      maiaDone: !(settings.humanModeEnabled && settings.maiaEnabled),
       latestAnalysis: null,
       startedAt: Date.now(),
-      hasRenderedOnce: false
+      hasRenderedOnce: false,
+      lastRenderSig: null
     };
     activeStreamCtx = ctx;
 
@@ -799,13 +942,12 @@
         })
         .then((res) => {
           if (reqId !== requestCounter) return;
+          ctx.maiaDone = true;
           if (res?.success && res.maia) {
             ctx.maiaData = res.maia;
-            // If Stockfish already returned (or even before it finishes), refresh human options
             if (ctx.latestAnalysis) {
               handleAnalysisUpdate(ctx, ctx.latestAnalysis, true);
             } else if (!settings.blunderGuardEnabled) {
-              // If blunder guard is off, we can display Maia moves immediately (respecting pacing)
               handleAnalysisUpdate(
                 ctx,
                 {
@@ -818,17 +960,26 @@
                 false
               );
             }
+          } else if (ctx.latestAnalysis) {
+            handleAnalysisUpdate(ctx, ctx.latestAnalysis, true);
           }
         })
-        .catch(() => {});
+        .catch(() => {
+          if (reqId !== requestCounter) return;
+          ctx.maiaDone = true;
+          if (ctx.latestAnalysis) {
+            handleAnalysisUpdate(ctx, ctx.latestAnalysis, true);
+          }
+        });
     }
 
     const needMultiPv =
       settings.humanModeEnabled ||
       settings.openingsEnabled ||
-      Boolean(baseBookData?.declinedGambit);
+      Boolean(baseBookData?.declinedGambit) ||
+      Boolean(historyCtx.repSig);
 
-    // Start streaming Stockfish evaluation for instant progressive depth updates
+    // Start streaming Stockfish evaluation with full UCI move history for native repetition awareness
     const port = ensureStreamPort();
     if (port) {
       try {
@@ -836,6 +987,8 @@
           type: "START_STREAM",
           requestId: reqId,
           fen: state.fen,
+          uciMoves: historyCtx.uciMoves,
+          repSig: historyCtx.repSig,
           depth: effectiveDepth,
           maxTimeMs: 2500,
           multiPv: needMultiPv ? 5 : 1,
@@ -852,6 +1005,8 @@
       const response = await chrome.runtime.sendMessage({
         type: "ANALYZE_FEN",
         fen: state.fen,
+        uciMoves: historyCtx.uciMoves,
+        repSig: historyCtx.repSig,
         depth: effectiveDepth,
         maxTimeMs: 2500,
         multiPv: needMultiPv ? 5 : 1

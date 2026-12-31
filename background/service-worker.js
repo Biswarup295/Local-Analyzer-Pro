@@ -105,6 +105,8 @@ chrome.runtime.onConnect.addListener((port) => {
           streamId,
           requestId: msg.requestId,
           fen: msg.fen,
+          uciMoves: Array.isArray(msg.uciMoves) ? msg.uciMoves : null,
+          repSig: msg.repSig || "",
           depth: msg.depth || 15,
           maxTimeMs: msg.maxTimeMs || 2500,
           multiPv: msg.multiPv || 5,
@@ -173,6 +175,8 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         const result = await chrome.runtime.sendMessage({
           type: "ENGINE_EVALUATE",
           fen: message.fen,
+          uciMoves: Array.isArray(message.uciMoves) ? message.uciMoves : null,
+          repSig: message.repSig || "",
           depth: message.depth || 15,
           maxTimeMs: message.maxTimeMs || 2500,
           multiPv: message.multiPv || 1
